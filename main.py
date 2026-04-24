@@ -77,7 +77,7 @@ class GrokPlugin(Star):
     RETRYABLE_HTTP_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
     MODEL_CACHE_TTL_SECONDS = 300
     MODEL_PROBE_TIMEOUT = 15
-    IMAGE_RESPONSE_FORMAT_CANDIDATES = ("url", "b64_json", None)
+    IMAGE_RESPONSE_FORMAT_CANDIDATES = ("b64_json", "url", None)
 
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -1680,39 +1680,70 @@ class GrokPlugin(Star):
         if not has_multimodal:
             user_content = query
 
-        payload: Dict[str, Any] = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-            "temperature": 0.2,
-            "stream": False,
-        }
+        # Determine whether to use the new Responses API (for web search) or the legacy Chat Completions API
+        # When search_mode is "off", we avoid calling any web search tools and instead use the chat completions endpoint.
+        use_responses_api = search_mode != "off"
 
-        # 添加 search_parameters（如果需要联网）
-        if search_parameters:
-            payload["search_parameters"] = search_parameters
+        # Build the payload differently depending on which API we are using
+        if use_responses_api:
+            # For the Responses API, the messages are provided via the `input` field. The web_search tool
+            # is specified in the `tools` array. We disable inline citations to simplify parsing of the response.
+            payload: Dict[str, Any] = {
+                "model": model,
+                "input": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content},
+                ],
+                "tools": [{"type": "web_search"}],
+                # Disabling inline citations ensures the returned text does not contain markdown-style citations.
+                "include": ["no_inline_citations"],
+                "temperature": 0.2,
+                "stream": False,
+            }
+        else:
+            # Legacy Chat Completions payload. When search_mode is off we avoid including search_parameters, so the
+            # request will not trigger the deprecated live search API. We still send multimodal inputs if provided.
+            payload = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content},
+                ],
+                "temperature": 0.2,
+                "stream": False,
+            }
 
+        # Add reasoning-related parameters if requested
         if enable_thinking:
             payload["reasoning_effort"] = "high"
             if thinking_budget > 0:
                 payload["reasoning_budget_tokens"] = thinking_budget
 
+        # Merge additional body parameters from configuration
         extra_body = self._parse_json_config_dict("grok_search_extra_body")
+        if use_responses_api:
+            # For the Responses API, avoid overwriting core keys like model, input, tools, include, and stream.
+            reserved_keys = {"model", "input", "tools", "include", "stream"}
+        else:
+            # For Chat Completions, avoid overwriting model, messages, and stream.
+            reserved_keys = {"model", "messages", "stream"}
         for key, value in extra_body.items():
-            if key not in {"model", "messages", "stream"}:
+            if key not in reserved_keys:
                 payload[key] = value
 
+        # Construct headers
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         extra_headers = self._parse_json_config_dict("grok_search_extra_headers")
         for key, value in extra_headers.items():
             if str(key).lower() not in {"authorization", "content-type"}:
                 headers[str(key)] = str(value)
 
-        api_url = f"{self._get_base_url()}/v1/chat/completions"
+        # Choose the appropriate API endpoint
+        api_url = f"{self._get_base_url()}/v1/responses" if use_responses_api else f"{self._get_base_url()}/v1/chat/completions"
+
         raw_text = ""
 
+        # Perform the request with retries
         for attempt in range(self.MAX_REQUEST_RETRIES):
             try:
                 session = await self._ensure_session()
@@ -1723,6 +1754,7 @@ class GrokPlugin(Star):
                     timeout=aiohttp.ClientTimeout(total=timeout),
                 ) as resp:
                     raw_text = await resp.text()
+                    # Handle non-success status codes with retry if applicable
                     if resp.status != 200:
                         logger.warning(f"[对话/搜索] HTTP {resp.status}: {raw_text[:500]}")
                         if (
@@ -1740,6 +1772,7 @@ class GrokPlugin(Star):
                             "elapsed_ms": int((time.time() - started) * 1000),
                         }
 
+                # Parse JSON response
                 try:
                     data = json.loads(raw_text)
                 except json.JSONDecodeError:
@@ -1752,6 +1785,7 @@ class GrokPlugin(Star):
                         "elapsed_ms": int((time.time() - started) * 1000),
                     }
 
+                # Handle error returned within JSON
                 if "error" in data and isinstance(data.get("error"), (dict, str)):
                     error_info = data["error"]
                     error_msg = (
@@ -1768,41 +1802,112 @@ class GrokPlugin(Star):
                         "elapsed_ms": int((time.time() - started) * 1000),
                     }
 
-                choices = data.get("choices")
-                if not choices or not isinstance(choices, list):
+                # Parse response based on the API used
+                if use_responses_api:
+                    # Responses API returns an `output` list and optional `citations` field
+                    output = data.get("output")
+                    if not output or not isinstance(output, list):
+                        return {
+                            "ok": False,
+                            "error": "响应缺少 output 字段",
+                            "content": "",
+                            "sources": [],
+                            "raw": raw_text[:2000] if raw_text else "",
+                            "elapsed_ms": int((time.time() - started) * 1000),
+                        }
+                    # Extract the main text from the first message's output_text
+                    content_text: str = ""
+                    for item in output:
+                        if isinstance(item, dict) and item.get("type") == "message":
+                            for entry in item.get("content", []):
+                                if isinstance(entry, dict) and entry.get("type") == "output_text":
+                                    content_text = str(entry.get("text", "")).strip()
+                                    break
+                            if content_text:
+                                break
+                    if not content_text:
+                        return {
+                            "ok": False,
+                            "error": "API 返回了空响应",
+                            "content": "",
+                            "sources": [],
+                            "raw": raw_text[:2000] if raw_text else "",
+                            "elapsed_ms": int((time.time() - started) * 1000),
+                        }
+                    # Collect citations if provided. They are returned as a list of URLs.
+                    citations = data.get("citations", [])
+                    sources: List[Dict[str, str]] = []
+                    if isinstance(citations, list):
+                        for url in citations:
+                            if isinstance(url, str) and url:
+                                sources.append({"url": url, "title": "", "snippet": ""})
+
+                    # 尝试把模型返回的 JSON 字符串解析成 {content, sources}
+                    parsed = self._coerce_search_json(content_text)
+                    if parsed is not None:
+                        final_content = str(parsed.get("content") or "").strip()
+                        parsed_sources = parsed.get("sources")
+                        final_sources = []
+
+                        if isinstance(parsed_sources, list):
+                            for item in parsed_sources:
+                                if isinstance(item, dict) and item.get("url"):
+                                    final_sources.append({
+                                        "url": str(item.get("url")),
+                                        "title": str(item.get("title") or ""),
+                                        "snippet": str(item.get("snippet") or ""),
+                                    })
+
+                        if final_content:
+                            content_text = final_content
+                        if final_sources:
+                            sources = final_sources
+
                     return {
-                        "ok": False,
-                        "error": "响应缺少 choices 字段",
-                        "content": "",
-                        "sources": [],
+                        "ok": True,
+                        "content": content_text,
+                        "sources": sources,
                         "raw": raw_text[:2000] if raw_text else "",
+                        "model": data.get("model") or model,
+                        "usage": data.get("usage") or {},
                         "elapsed_ms": int((time.time() - started) * 1000),
                     }
-
-                choice = choices[0] if isinstance(choices[0], dict) else {}
-                message = choice.get("message") if isinstance(choice, dict) else {}
-                content, sources, raw = self._parse_search_message((message or {}).get("content"))
-
-                if not content:
+                else:
+                    # Chat Completions API: extract from choices as before
+                    choices = data.get("choices")
+                    if not choices or not isinstance(choices, list):
+                        return {
+                            "ok": False,
+                            "error": "响应缺少 choices 字段",
+                            "content": "",
+                            "sources": [],
+                            "raw": raw_text[:2000] if raw_text else "",
+                            "elapsed_ms": int((time.time() - started) * 1000),
+                        }
+                    choice = choices[0] if isinstance(choices[0], dict) else {}
+                    message = choice.get("message") if isinstance(choice, dict) else {}
+                    # Use existing parser to extract content and sources from the message
+                    content, sources, raw = self._parse_search_message((message or {}).get("content"))
+                    if not content:
+                        return {
+                            "ok": False,
+                            "error": "API 返回了空响应",
+                            "content": "",
+                            "sources": [],
+                            "raw": raw_text[:2000] if raw_text else "",
+                            "elapsed_ms": int((time.time() - started) * 1000),
+                        }
                     return {
-                        "ok": False,
-                        "error": "API 返回了空响应",
-                        "content": "",
-                        "sources": [],
-                        "raw": raw_text[:2000] if raw_text else "",
+                        "ok": True,
+                        "content": content,
+                        "sources": sources,
+                        "raw": raw,
+                        "model": data.get("model") or model,
+                        "usage": data.get("usage") or {},
                         "elapsed_ms": int((time.time() - started) * 1000),
                     }
-
-                return {
-                    "ok": True,
-                    "content": content,
-                    "sources": sources,
-                    "raw": raw,
-                    "model": data.get("model") or model,
-                    "usage": data.get("usage") or {},
-                    "elapsed_ms": int((time.time() - started) * 1000),
-                }
             except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
+                # Retry on timeout or client errors if applicable
                 if attempt < self.MAX_REQUEST_RETRIES - 1:
                     await asyncio.sleep(self._retry_delay_seconds(attempt))
                     continue
@@ -1815,6 +1920,7 @@ class GrokPlugin(Star):
                     "elapsed_ms": int((time.time() - started) * 1000),
                 }
             except Exception as exc:
+                # Log unexpected exceptions and stop retrying after the last attempt
                 if attempt < self.MAX_REQUEST_RETRIES - 1:
                     await asyncio.sleep(self._retry_delay_seconds(attempt))
                     continue
@@ -1828,6 +1934,7 @@ class GrokPlugin(Star):
                     "elapsed_ms": int((time.time() - started) * 1000),
                 }
 
+        # Fallback return if all retries fail
         return {
             "ok": False,
             "error": "请求失败，请稍后重试",
@@ -1907,14 +2014,71 @@ class GrokPlugin(Star):
 
     # ==================== 媒体处理 ====================
 
+    # async def _download_media(self, url: str) -> Optional[bytes]:
+    #     try:
+    #         session = await self._ensure_session()
+    #         async with session.get(url, timeout=aiohttp.ClientTimeout(total=120)) as resp:
+    #             resp.raise_for_status()
+    #             return await resp.read()
+    #     except Exception as e:
+    #         logger.error(f"媒体下载失败: {e}")
+    #         return None
+    
     async def _download_media(self, url: str) -> Optional[bytes]:
         try:
+            if not url:
+                logger.error("媒体下载失败: 空 URL")
+                return None
+    
+            url = str(url).strip().strip('\'"')
+    
+            # 兼容 JSON 转义 URL
+            url = url.replace("\\/", "/")
+    
+            # 相对路径补全
+            if url.startswith("/"):
+                url = f"{self._get_base_url()}{url}"
+    
+            headers = {}
+    
+            # 对同源地址自动补鉴权
+            base_url = self._get_base_url().rstrip("/")
+            if url.startswith(base_url):
+                api_key = str(self.conf.get("grok_api_key", "")).strip()
+                if api_key:
+                    headers["Authorization"] = f"Bearer {api_key}"
+    
             session = await self._ensure_session()
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=120)) as resp:
-                resp.raise_for_status()
-                return await resp.read()
+            async with session.get(
+                url,
+                headers=headers,
+                allow_redirects=True,
+                timeout=aiohttp.ClientTimeout(total=120),
+            ) as resp:
+                content_type = resp.headers.get("Content-Type", "")
+                if resp.status != 200:
+                    text = await resp.text()
+                    logger.error(
+                        f"媒体下载失败: status={resp.status}, url={url}, body={text[:300]}"
+                    )
+                    return None
+    
+                media_bytes = await resp.read()
+                if not media_bytes:
+                    logger.error(f"媒体下载失败: 空响应, url={url}")
+                    return None
+    
+                # 可选：拦一下明显不是媒体的返回
+                if "text/html" in content_type.lower():
+                    logger.error(
+                        f"媒体下载失败: 返回的是 HTML 页面，不是媒体文件, url={url}"
+                    )
+                    return None
+    
+                return media_bytes
+    
         except Exception as e:
-            logger.error(f"媒体下载失败: {e}")
+            logger.error(f"媒体下载失败: url={url}, error={e}")
             return None
 
     async def _load_bytes(self, src: str) -> Optional[bytes]:
