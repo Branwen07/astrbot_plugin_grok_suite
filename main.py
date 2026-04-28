@@ -36,7 +36,8 @@ class GrokPlugin(Star):
     """Grok 多媒体与联网搜索插件 - 支持生图、生视频、联网搜索"""
 
     DEFAULT_TEXT_IMAGE_SIZE = "720x1280"  # 9:16 竖屏
-    DEFAULT_VIDEO_SIZE = "1792x1024"      # 3:2 横构图
+    #DEFAULT_VIDEO_SIZE = "1792x1024"      # 3:2 横构图
+    DEFAULT_VIDEO_SIZE = "1280x720"      # 16:9 横构图
     DEFAULT_VIDEO_LENGTH_SECONDS = 6
     SUPPORTED_VIDEO_LENGTH_SECONDS = (6, 10, 15)
     VIDEO_RESOLUTION_NAME = "720p"
@@ -1002,12 +1003,12 @@ class GrokPlugin(Star):
         target_size: str = "1280x720",
         video_length: int = 6,
     ) -> Tuple[Optional[str], Optional[str]]:
-        """调用 Grok 生视频 API
-
-        使用 /v1/chat/completions 接口，模型为 grok-imagine-1.0-video
+        """调用 Grok 生视频 API（/v1/videos 异步任务接口）
+    
+        流程：POST 创建任务 → 轮询状态 → 获取视频
         """
         base_url = self._get_base_url()
-        api_url = f"{base_url}/v1/chat/completions"
+        api_url = f"{base_url}/v1/videos"
         configured_model = self.conf.get("grok_video_model", "grok-imagine-1.0-video")
         model = await self._resolve_model(
             configured_model=configured_model,
@@ -1016,121 +1017,219 @@ class GrokPlugin(Star):
         )
         if video_length not in self.SUPPORTED_VIDEO_LENGTH_SECONDS:
             video_length = self.DEFAULT_VIDEO_LENGTH_SECONDS
-
+    
         enhanced_prompt = self._build_video_prompt(prompt, has_reference_image=bool(image_bytes))
-        content_blocks: List[Dict[str, Any]] = [{"type": "text", "text": enhanced_prompt}]
+        size = self._normalize_video_size(target_size)
+    
+        payload: Dict[str, Any] = {
+            "model": model,
+            "prompt": enhanced_prompt,
+            "size": size,
+            "duration": video_length,
+        }
+    
         if image_bytes:
             mime_type = self._detect_mime_type(image_bytes)
             base64_image = base64.b64encode(image_bytes).decode("utf-8")
-            content_blocks.append(
-                {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{base64_image}"}}
-            )
-
-        messages = [{"role": "user", "content": content_blocks}]
-
-        # 优先尝试增强参数；若后端不支持 preset，再自动降级到基础参数
-        video_config_candidates: List[Dict[str, Any]] = [
-            {
-                "aspect_ratio": self._size_to_aspect_ratio(target_size),
-                "resolution_name": self.VIDEO_RESOLUTION_NAME,
-                "video_length": video_length,
-                "preset": "custom",
-            },
-            {
-                "aspect_ratio": self._size_to_aspect_ratio(target_size),
-                "resolution_name": self.VIDEO_RESOLUTION_NAME,
-                "video_length": video_length,
-            },
-        ]
-
-        last_error: Optional[str] = None
-        for config_index, current_video_config in enumerate(video_config_candidates):
-            logger.info(f"[生视频] 尝试配置 {config_index + 1}: {current_video_config}")
-            payload = {
-                "model": model,
-                "messages": messages,
-                "stream": True,
-                "video_config": current_video_config,
-            }
-            logger.info(f"[生视频] 完整请求参数: {payload}")
-
-            need_fallback_config = False
-            for attempt in range(self.MAX_REQUEST_RETRIES):
+            payload["image_url"] = f"data:{mime_type};base64,{base64_image}"
+    
+        log_payload = {k: v for k, v in payload.items() if k != "image_url"}
+        logger.info(f"[生视频] 请求参数: {log_payload}")
+    
+        # ====== 第一步：创建任务（只调用一次！）======
+        try:
+            session = await self._ensure_session()
+            async with session.post(
+                api_url,
+                headers=self._get_headers(),
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=60),
+            ) as resp:
+                text = await resp.text()
+                logger.info(f"[生视频] 创建任务响应 (状态码: {resp.status}): {text[:1000]}")
+    
+                if resp.status != 200:
+                    detail = self._extract_api_error_message(text)
+                    return None, self._translate_error(detail or f"创建任务失败，状态码: {resp.status}")
+    
                 try:
-                    session = await self._ensure_session()
-                    async with session.post(
-                        api_url,
-                        headers=self._get_headers(),
-                        json=payload,
-                        timeout=aiohttp.ClientTimeout(total=self.VIDEO_TIMEOUT)
-                    ) as resp:
-                        if resp.status != 200:
-                            text = await resp.text()
-                            logger.error(f"[图生视频] API 请求失败 (状态码: {resp.status}): {text[:200]}")
-                            detail = self._extract_api_error_message(text)
-                            translated_error = self._translate_error(detail or f"状态码: {resp.status}")
-                            last_error = translated_error
-
-                            if (
-                                self._is_retryable_status(resp.status)
-                                and attempt < self.MAX_REQUEST_RETRIES - 1
-                            ):
-                                await asyncio.sleep(self._retry_delay_seconds(attempt))
-                                continue
-
-                            detail_lower = (detail or "").lower()
-                            if (
-                                config_index < len(video_config_candidates) - 1
-                                and current_video_config.get("preset")
-                                and (
-                                    resp.status == 400
-                                    or "preset" in detail_lower
-                                    or "video_config" in detail_lower
-                                )
-                            ):
-                                logger.warning(
-                                    f"[图生视频] 增强参数不可用，回退基础参数: {detail[:120]}"
-                                )
-                                need_fallback_config = True
-                                break
-
-                            return None, translated_error
-
-                        media_bytes, media_url, error = await self._parse_media_response(resp, "video")
-                        if error:
-                            if attempt < self.MAX_REQUEST_RETRIES - 1:
-                                await asyncio.sleep(self._retry_delay_seconds(attempt))
-                                continue
-                            return None, error
-                        if media_bytes:
-                            # 返回 bytes 需要先保存为临时文件
-                            filename = f"grok_video_{int(time.time())}_{uuid.uuid4().hex[:8]}.mp4"
-                            file_path = self.temp_dir / filename
-                            async with aiofiles.open(file_path, "wb") as f:
-                                await f.write(media_bytes)
-                            return str(file_path), None
-                        if media_url:
-                            return media_url, None
-                        return None, "API 响应中未包含有效视频内容"
-
-                except (asyncio.TimeoutError, aiohttp.ClientError):
-                    if attempt == self.MAX_REQUEST_RETRIES - 1:
-                        last_error = "请求超时，请重试"
-                    else:
-                        await asyncio.sleep(self._retry_delay_seconds(attempt))
-                except Exception as e:
-                    if attempt == self.MAX_REQUEST_RETRIES - 1:
-                        logger.error(f"[图生视频] 请求异常: {e}")
-                        last_error = self._translate_error(str(e))
-                    else:
-                        await asyncio.sleep(self._retry_delay_seconds(attempt))
-
-            if need_fallback_config:
+                    task_data = json.loads(text)
+                except json.JSONDecodeError:
+                    return None, f"创建任务返回非JSON响应: {text[:200]}"
+    
+        except asyncio.TimeoutError:
+            return None, "创建视频任务超时"
+        except Exception as e:
+            logger.error(f"[生视频] 创建任务异常: {e}")
+            return None, self._translate_error(str(e))
+    
+        # ====== 提取 task_id ======
+        task_id = task_data.get("task_id") or task_data.get("id")
+        if not task_id:
+            # 如果响应中直接包含视频（非异步模式），直接提取
+            url = self._deep_extract_video_url(task_data)
+            if url:
+                return url, None
+            return None, f"响应中未找到 task_id: {json.dumps(task_data, ensure_ascii=False)[:300]}"
+    
+        status = task_data.get("status", "")
+        logger.info(f"[生视频] 任务已创建: task_id={task_id}, status={status}")
+    
+        # ====== 第二步：轮询任务状态 ======
+        poll_url = f"{api_url}/{task_id}"
+        max_poll_time = self.VIDEO_TIMEOUT  # 总超时时间
+        poll_interval = 5  # 轮询间隔（秒）
+        start_time = time.time()
+    
+        while True:
+            elapsed = time.time() - start_time
+            if elapsed > max_poll_time:
+                return None, f"视频生成超时（已等待 {int(elapsed)} 秒）"
+    
+            await asyncio.sleep(poll_interval)
+    
+            try:
+                async with session.get(
+                    poll_url,
+                    headers=self._get_headers(),
+                    timeout=aiohttp.ClientTimeout(total=30),
+                ) as poll_resp:
+                    poll_text = await poll_resp.text()
+    
+                    if poll_resp.status != 200:
+                        logger.warning(f"[生视频] 轮询失败 (状态码: {poll_resp.status}): {poll_text[:300]}")
+                        # 轮询失败不立即退出，继续重试
+                        continue
+    
+                    try:
+                        poll_data = json.loads(poll_text)
+                    except json.JSONDecodeError:
+                        logger.warning(f"[生视频] 轮询返回非JSON: {poll_text[:300]}")
+                        continue
+    
+                    status = poll_data.get("status", "unknown")
+                    progress = poll_data.get("progress", 0)
+                    logger.info(f"[生视频] 轮询状态: status={status}, progress={progress}, 已等待 {int(elapsed)}s")
+    
+                    # ---- 任务完成 ----
+                    if status in ("completed", "complete", "succeeded", "success", "done"):
+                        return self._extract_video_from_task(poll_data)
+    
+                    # ---- 任务失败 ----
+                    if status in ("failed", "error", "cancelled", "canceled"):
+                        error_msg = (
+                            poll_data.get("error", {}).get("message")
+                            or poll_data.get("error_message")
+                            or poll_data.get("message")
+                            or f"任务失败: {status}"
+                        )
+                        return None, self._translate_error(str(error_msg))
+    
+                    # ---- 还在处理中，继续轮询 ----
+                    # queued, processing, in_progress, pending 等都继续等
+    
+            except asyncio.TimeoutError:
+                logger.warning(f"[生视频] 轮询超时，继续等待...")
                 continue
-            if last_error:
-                return None, last_error
+            except Exception as e:
+                logger.warning(f"[生视频] 轮询异常: {e}，继续等待...")
+                continue
+    
+    def _extract_video_from_task(self, task_data: dict) -> Tuple[Optional[str], Optional[str]]:
+        """从完成的任务响应中提取视频 URL 或保存视频数据"""
+        logger.info(f"[生视频] 任务完成，响应内容: {json.dumps(task_data, ensure_ascii=False)[:1500]}")
+    
+        # 1. 尝试从常见字段提取 URL
+        url_fields = [
+            "url", "video_url", "result_url", "download_url",
+            "output_url", "media_url", "file_url",
+        ]
+    
+        # 顶层字段
+        for key in url_fields:
+            val = task_data.get(key)
+            if isinstance(val, str) and val.startswith(("http://", "https://")):
+                logger.info(f"[生视频] 提取到视频 URL (字段: {key})")
+                return val, None
+    
+        # result / output 嵌套
+        for nested_key in ("result", "output", "data", "video"):
+            nested = task_data.get(nested_key)
+            if isinstance(nested, dict):
+                for key in url_fields:
+                    val = nested.get(key)
+                    if isinstance(val, str) and val.startswith(("http://", "https://")):
+                        logger.info(f"[生视频] 提取到视频 URL (字段: {nested_key}.{key})")
+                        return val, None
+            elif isinstance(nested, str) and nested.startswith(("http://", "https://")):
+                return nested, None
+            elif isinstance(nested, list):
+                for item in nested:
+                    if isinstance(item, dict):
+                        for key in url_fields:
+                            val = item.get(key)
+                            if isinstance(val, str) and val.startswith(("http://", "https://")):
+                                return val, None
+                    elif isinstance(item, str) and item.startswith(("http://", "https://")):
+                        return item, None
+    
+        # 2. 尝试深度搜索
+        url = self._deep_extract_video_url(task_data)
+        if url:
+            return url, None
+    
+        # 3. 尝试 Base64
+        b64 = self._deep_extract_video_b64(task_data)
+        if b64:
+            try:
+                video_bytes = base64.b64decode(b64)
+                filename = f"grok_video_{int(time.time())}_{uuid.uuid4().hex[:8]}.mp4"
+                file_path = self.temp_dir / filename
+                with open(file_path, "wb") as f:
+                    f.write(video_bytes)
+                return str(file_path), None
+            except Exception as e:
+                return None, f"Base64 解码失败: {e}"
+    
+        return None, f"任务已完成但无法提取视频内容，响应: {json.dumps(task_data, ensure_ascii=False)[:500]}"
 
-        return None, last_error or "所有重试均失败"
+        
+    # ==================== 映射支持的视频尺寸比例 ====================
+    SUPPORTED_VIDEO_SIZES = {"16:9", "9:16"}
+    
+    def _normalize_video_size(self, target_size: str) -> str:
+        """将用户输入/内部传入的 size 规范化为 API 支持的格式
+        
+        API 支持: "16:9", "9:16", "WxH"
+        """
+        target_size = target_size.strip()
+    
+        # 已经是支持的比例格式，直接返回
+        if target_size in self.SUPPORTED_VIDEO_SIZES:
+            return target_size
+    
+        # WxH 格式（如 "1280x720"），直接透传
+        if "x" in target_size.lower():
+            parts = target_size.lower().split("x")
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                return target_size
+    
+        # 其他比例格式（如 "3:2"）映射到最接近的支持比例
+        if ":" in target_size:
+            parts = target_size.split(":")
+            if len(parts) == 2:
+                try:
+                    w, h = float(parts[0]), float(parts[1])
+                    ratio = w / h
+                    # ratio > 1 → 横屏 → 16:9; ratio < 1 → 竖屏 → 9:16
+                    return "16:9" if ratio >= 1.0 else "9:16"
+                except (ValueError, ZeroDivisionError):
+                    pass
+    
+        # 默认横屏
+        logger.warning(f"[生视频] 无法解析 size '{target_size}'，默认使用 16:9")
+        return "16:9"
+
 
     # ==================== 响应解析 ====================
 
@@ -1226,6 +1325,114 @@ class GrokPlugin(Star):
             return None, extracted_url, None
 
         return None, None, "未能从响应中提取媒体内容"
+    
+    @staticmethod
+    def _deep_extract_video_url(data: Any) -> Optional[str]:
+        """递归搜索 JSON 结构中的视频/媒体 URL"""
+        if isinstance(data, str):
+            data = data.strip()
+            if data.startswith(("http://", "https://")):
+                return data
+            return None
+    
+        if isinstance(data, list):
+            for item in data:
+                found = GrokPlugin._deep_extract_video_url(item)
+                if found:
+                    return found
+            return None
+    
+        if isinstance(data, dict):
+            # 优先检查常见的 URL 字段名
+            url_keys = (
+                "url", "video_url", "media_url", "file_url",
+                "download_url", "result_url", "video",
+            )
+            for key in url_keys:
+                val = data.get(key)
+                if isinstance(val, str) and val.strip().startswith(("http://", "https://")):
+                    return val.strip()
+    
+            # 检查 data 数组（OpenAI 格式）
+            data_list = data.get("data")
+            if isinstance(data_list, list):
+                for item in data_list:
+                    if isinstance(item, dict):
+                        for key in url_keys:
+                            val = item.get(key)
+                            if isinstance(val, str) and val.strip().startswith(("http://", "https://")):
+                                return val.strip()
+    
+            # 检查 choices 格式（Chat Completions）
+            for choice in data.get("choices", []):
+                if not isinstance(choice, dict):
+                    continue
+                msg = choice.get("message") or choice.get("delta") or {}
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip().startswith(("http://", "https://")):
+                    return content.strip()
+                if isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, dict):
+                            img_url_obj = part.get("image_url") or part.get("video_url")
+                            if isinstance(img_url_obj, dict):
+                                u = img_url_obj.get("url", "")
+                                if u.startswith(("http://", "https://")):
+                                    return u
+                            for key in url_keys:
+                                val = part.get(key)
+                                if isinstance(val, str) and val.startswith(("http://", "https://")):
+                                    return val
+    
+            # 递归搜索嵌套结构
+            nested_keys = ("result", "output", "response", "video", "media")
+            for key in nested_keys:
+                val = data.get(key)
+                if isinstance(val, (dict, list)):
+                    found = GrokPlugin._deep_extract_video_url(val)
+                    if found:
+                        return found
+    
+        return None
+    
+    @staticmethod
+    def _deep_extract_video_b64(data: Any) -> Optional[str]:
+        """递归搜索 JSON 结构中的 Base64 视频数据"""
+        if isinstance(data, str):
+            if data.startswith("data:") and "base64," in data:
+                return data.split("base64,", 1)[1]
+            if len(data) > 1000 and re.match(r'^[A-Za-z0-9+/]+={0,2}$', data[:200]):
+                return data
+            return None
+    
+        if isinstance(data, list):
+            for item in data:
+                found = GrokPlugin._deep_extract_video_b64(item)
+                if found:
+                    return found
+            return None
+    
+        if isinstance(data, dict):
+            b64_keys = ("b64_json", "base64", "video_base64", "data")
+            for key in b64_keys:
+                val = data.get(key)
+                if isinstance(val, str) and len(val) > 1000:
+                    if val.startswith("data:") and "base64," in val:
+                        return val.split("base64,", 1)[1]
+                    if re.match(r'^[A-Za-z0-9+/]+={0,2}$', val[:200]):
+                        return val
+    
+            data_list = data.get("data")
+            if isinstance(data_list, list):
+                for item in data_list:
+                    if isinstance(item, dict):
+                        for key in b64_keys:
+                            val = item.get(key)
+                            if isinstance(val, str) and len(val) > 1000:
+                                return val
+    
+        return None
+
 
     def _parse_json_response(self, data: dict) -> Tuple[Optional[str], Optional[str], Optional[str]]:
         """解析 JSON 响应，返回 (url, base64, text)"""
